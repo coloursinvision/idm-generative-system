@@ -133,8 +133,8 @@ A supervised model (`TuningEstimator`) that maps a regional/aesthetic profile to
 | **L6** | `model_training.py` | XGBoost + Optuna HPO, MLflow tracking -> `TuningEstimator` |
 
 - **Reproducibility:** DVC pipeline (`dvc.yaml`: `generate -> validate -> train`); model artifacts and the synthetic dataset are content-hashed (`dvc_dataset_hash` MLflow tag).
-- **Registry:** `TuningEstimator/Production` (served by `/tuning`); each training run registers a new version under the alias `challenger`.
-- **Serving:** the FastAPI lifespan loads `models:/TuningEstimator/Production` from the MLflow registry (artifacts on DigitalOcean Spaces). `/tuning` returns resonant points; `/tuning/extract` turns free text into a structured `TuningRequest` via GPT-4o. Both endpoints emit Langfuse traces.
+- **Registry:** `/tuning` serves the `TuningEstimator` version under the alias `champion`; each training run registers a new version under the alias `challenger`, and `champion` moves only by hand.
+- **Serving:** the FastAPI lifespan resolves the `champion` alias once at startup and loads that version from the MLflow registry (artifacts on DigitalOcean Spaces). `/tuning` returns resonant points; `/tuning/extract` turns free text into a structured `TuningRequest` via GPT-4o. Both endpoints emit Langfuse traces.
 - **Methodology:** leakage-safe split / HPO isolation / target-framing invariants - see [docs/ML_METHODOLOGY_NOTES.md](docs/ML_METHODOLOGY_NOTES.md).
 
 > Pipeline execution (training / `dvc repro`) runs on a workstation, **never** on the production host.
