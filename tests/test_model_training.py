@@ -322,6 +322,113 @@ class TestTrain:
         predictions = mlflow.pyfunc.load_model(uri).predict(X.iloc[80:])
         assert predictions.shape == (20, len(target_cols))
 
+    def test_train_names_the_newest_version_challenger_without_a_stage(self) -> None:
+        """Each run registers a version under the alias challenger and sets no stage.
+
+        MLflow deprecates registry stages in favour of aliases. challenger follows the
+        newest version, so after two runs it names the second. Search results carry no
+        aliases, so the alias is read through get_model_version_by_alias.
+        """
+        from mlflow.tracking import MlflowClient
+
+        df = _make_training_df(100)
+        feature_cols, target_cols = extract_feature_target_columns(df)
+        X, y = prepare_data(df, feature_cols, target_cols)
+        config = TrainingConfig(
+            experiment_name="test-alias",
+            registry_name="TestAliasModel",
+            xgboost_params={"n_estimators": 10, "max_depth": 3},
+        )
+
+        train(X.iloc[:80], y.iloc[:80], X.iloc[80:], y.iloc[80:], config)
+        train(X.iloc[:80], y.iloc[:80], X.iloc[80:], y.iloc[80:], config)
+
+        client = MlflowClient()
+        versions = client.search_model_versions("name='TestAliasModel'")
+        assert sorted(int(version.version) for version in versions) == [1, 2]
+        assert {version.current_stage for version in versions} == {"None"}
+        challenger = client.get_model_version_by_alias("TestAliasModel", "challenger")
+        assert int(challenger.version) == 2
+
+    def test_train_logs_by_name_and_registers_the_returned_uri(self) -> None:
+        """The model is logged by name and registered from the URI that log_model returns.
+
+        MLflow 3 deprecates artifact_path, and a runs:/ URI is resolved through a search
+        for the logged model. MLflow announces both on its own loggers, which do not
+        propagate to the root logger, so a handler on the mlflow logger collects them.
+        """
+        import logging
+        from logging.handlers import BufferingHandler
+
+        df = _make_training_df(100)
+        feature_cols, target_cols = extract_feature_target_columns(df)
+        X, y = prepare_data(df, feature_cols, target_cols)
+        config = TrainingConfig(
+            experiment_name="test-forms",
+            registry_name="TestFormsModel",
+            xgboost_params={"n_estimators": 10, "max_depth": 3},
+        )
+        records = BufferingHandler(capacity=10_000)
+        records.setLevel(logging.WARNING)
+        mlflow_logger = logging.getLogger("mlflow")
+        mlflow_logger.addHandler(records)
+        try:
+            train(X.iloc[:80], y.iloc[:80], X.iloc[80:], y.iloc[80:], config)
+        finally:
+            mlflow_logger.removeHandler(records)
+
+        messages = [record.getMessage() for record in records.buffer]
+        assert not [message for message in messages if "artifact_path" in message], messages
+        assert not [message for message in messages if "has no artifacts" in message], messages
+
+    def test_train_tags_the_run_with_the_dataset_hash(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The run records the hash of its dataset, which /tuning reports as provenance."""
+        import mlflow
+
+        monkeypatch.setenv("DVC_DATASET_HASH", "0123456789abcdef0123456789abcdef")
+        df = _make_training_df(100)
+        feature_cols, target_cols = extract_feature_target_columns(df)
+        X, y = prepare_data(df, feature_cols, target_cols)
+        config = TrainingConfig(
+            experiment_name="test-hash",
+            registry_name="TestHashModel",
+            xgboost_params={"n_estimators": 10, "max_depth": 3},
+        )
+
+        train(X.iloc[:80], y.iloc[:80], X.iloc[80:], y.iloc[80:], config)
+
+        experiment = mlflow.get_experiment_by_name("test-hash")
+        runs = mlflow.search_runs(experiment_ids=[experiment.experiment_id])
+        assert runs["tags.dvc_dataset_hash"].tolist() == ["0123456789abcdef0123456789abcdef"]
+
+    def test_train_returns_what_a_plain_fit_produces(self) -> None:
+        """The pipeline and metrics train() returns are those of a plain fit.
+
+        The DVC train stage writes its outputs from them, so a change to the steps that
+        log and register the model cannot change an output, and dvc commit records it.
+        """
+        df = _make_training_df(100)
+        feature_cols, target_cols = extract_feature_target_columns(df)
+        X, y = prepare_data(df, feature_cols, target_cols)
+        params = {"n_estimators": 10, "max_depth": 3}
+        config = TrainingConfig(
+            experiment_name="test-plain",
+            registry_name="TestPlainModel",
+            xgboost_params=params,
+        )
+        X_train, X_test, y_train, y_test = X.iloc[:80], X.iloc[80:], y.iloc[:80], y.iloc[80:]
+
+        pipeline, metrics = train(X_train, y_train, X_test, y_test, config)
+
+        reference = build_pipeline(params, random_state=config.random_state, n_targets=y.shape[1])
+        reference.fit(X_train, y_train)
+        expected = reference.predict(X_test)
+        np.testing.assert_array_equal(pipeline.predict(X_test), expected)
+        rmse = np.sqrt(np.mean((y_test.to_numpy() - expected) ** 2, axis=0))
+        assert metrics["rmse_mean"] == pytest.approx(float(np.mean(rmse)))
+
 
 # Optuna HPO smoke test
 
