@@ -19,8 +19,8 @@ Test environment requirements:
       tests still pass without it, but Langfuse-specific tests are skipped
     - LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY / LANGFUSE_HOST env vars
     - OPENAI_API_KEY (any value - only used by V1 RAGPipeline at import)
-    - no MLflow server: the lifespan loads the model that tuning_registry
-      trains and promotes to Production in a SQLite store under a
+    - no MLflow server: the lifespan loads the version that the alias
+      champion names in the SQLite store that tuning_registry builds under a
       temporary directory
 """
 
@@ -274,7 +274,7 @@ class TestFailSoft:
         """app.state.tuning_model = None -> /tuning returns 503.
 
         Simulates the lifespan fail-soft outcome (mlflow load failure,
-        network blip, no Production version in registry).
+        network blip, no version under the alias champion).
         """
         monkeypatch.setattr(client.app.state, "tuning_model", None)
         r = client.post("/tuning", json=_valid_payload())
@@ -358,6 +358,63 @@ class TestServedModel:
         r = client.post("/tuning", json=_valid_payload())
         assert r.status_code == 200
         assert r.json()["model_version"] == tuning_registry.run_id
+
+
+# The alias champion: the only version the lifespan serves
+
+
+class TestChampionAlias:
+    """A version goes live only once the alias champion names it."""
+
+    def test_a_registry_without_champion_serves_no_model(
+        self, registry_without_champion: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Without champion the lifespan serves nothing and names the missing alias.
+
+        Training registers a version under challenger, never under champion, so a new
+        version cannot go live by itself. The lifespan runs on a fresh application
+        through TestClient, so the module client keeps its state.
+        """
+        from fastapi import FastAPI
+
+        from api.main import lifespan
+
+        with (
+            caplog.at_level("WARNING", logger="api.main"),
+            TestClient(FastAPI(lifespan=lifespan)) as fresh,
+        ):
+            assert fresh.app.state.tuning_model is None
+            assert fresh.app.state.tuning_model_metadata is None
+
+        warnings = [record.getMessage() for record in caplog.records if record.name == "api.main"]
+        assert any("alias 'champion'" in message for message in warnings), warnings
+
+    def test_a_champion_without_a_source_run_serves_no_model(
+        self, registry_without_champion: str, tmp_path: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A champion version created without a run gives no target columns to serve.
+
+        The registry accepts a version made from a path alone; the lifespan serves
+        nothing for it and says why, rather than fail at the first request.
+        """
+        from fastapi import FastAPI
+        from mlflow.tracking import MlflowClient
+
+        from api.main import lifespan
+
+        client = MlflowClient()
+        version = client.create_model_version("TuningEstimator", str(tmp_path / "model"))
+        client.set_registered_model_alias("TuningEstimator", "champion", version.version)
+
+        with (
+            caplog.at_level("WARNING", logger="api.main"),
+            TestClient(FastAPI(lifespan=lifespan)) as fresh,
+        ):
+            assert fresh.app.state.tuning_model is None
+            assert fresh.app.state.tuning_model_metadata is None
+
+        warnings = [record.getMessage() for record in caplog.records if record.name == "api.main"]
+        assert any("has no source run" in message for message in warnings), warnings
 
 
 # Langfuse fail-open: trace breaks -> request still succeeds

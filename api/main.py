@@ -65,9 +65,10 @@ from knowledge.rag import RAGPipeline
 logger = logging.getLogger(__name__)
 
 
-# Model-serving lifespan: the tuning model is loaded once at startup.
-# (TuningEstimator v1 must be promoted Staging -> Production before this
-# lifespan can succeed.)
+# Model-serving lifespan: the tuning model is loaded once at startup, from the
+# version of TuningEstimator that the registry alias champion names. Training
+# names each new version challenger, and champion moves only by hand, so a new
+# version never goes live by itself.
 #
 # Behaviour:
 #   - Fail-soft on model load failure: V1 endpoints continue to serve.
@@ -77,8 +78,9 @@ logger = logging.getLogger(__name__)
 #     [ml]); the lifespan runs always and no-ops gracefully when mlflow is
 #     unavailable.
 #   - Model metadata (run_id, dataset_dvc_hash) is extracted at startup from
-#     the MLflow Model Registry and cached in app.state.tuning_model_metadata,
-#     so there are no per-request registry calls.
+#     the version the alias resolves to and cached in
+#     app.state.tuning_model_metadata, so there are no per-request registry
+#     calls.
 #   - dataset_dvc_hash is sourced from the MLflow run tag "dvc_dataset_hash";
 #     a "unknown" placeholder is logged at WARNING when the tag is absent (the
 #     v1 baseline run predates training-side tag logging).
@@ -86,6 +88,7 @@ logger = logging.getLogger(__name__)
 try:
     import mlflow
     import pandera as pa
+    from mlflow.exceptions import MlflowException
     from mlflow.tracking import MlflowClient
 
     from engine.ml.dataset_schema import InferenceSchema
@@ -105,14 +108,14 @@ except ImportError:
     _HAS_LANGFUSE = False
 
 _TUNING_MODEL_REGISTRY_NAME = "TuningEstimator"
-_TUNING_MODEL_PROD_URI = "models:/TuningEstimator/Production"
+_TUNING_MODEL_ALIAS = "champion"
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan - load /tuning model once at startup.
 
-    On any failure (mlflow not installed, no Production version in registry,
+    On any failure (mlflow not installed, no version under the alias champion,
     network or artefact-store error) the lifespan logs a WARNING and leaves
     ``app.state.tuning_model = None`` - the /tuning handler
     will then return HTTP 503 Service Unavailable. V1 endpoints are
@@ -137,21 +140,35 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     else:
         try:
-            model = mlflow.pyfunc.load_model(_TUNING_MODEL_PROD_URI)
             client = MlflowClient()
-            versions = client.get_latest_versions(
-                name=_TUNING_MODEL_REGISTRY_NAME,
-                stages=["Production"],
-            )
-            if not versions:
-                logger.warning(
-                    "V2.3 /tuning disabled — no Production version in "
-                    "MLflow Registry for model '%s'. Promote a Staging "
-                    "version manually before this lifespan retries.",
-                    _TUNING_MODEL_REGISTRY_NAME,
+            try:
+                mv = client.get_model_version_by_alias(
+                    _TUNING_MODEL_REGISTRY_NAME, _TUNING_MODEL_ALIAS
                 )
-            else:
-                mv = versions[0]
+            except MlflowException as e:
+                mv = None
+                logger.warning(
+                    "V2.3 /tuning disabled: could not resolve the alias '%s' of "
+                    "model '%s' (%s). Set the alias on the version to serve; the "
+                    "lifespan reads it at the next start.",
+                    _TUNING_MODEL_ALIAS,
+                    _TUNING_MODEL_REGISTRY_NAME,
+                    e,
+                )
+            if mv is not None and mv.run_id is None:
+                logger.warning(
+                    "V2.3 /tuning disabled: version %s under the alias '%s' has no "
+                    "source run to read its metadata from.",
+                    mv.version,
+                    _TUNING_MODEL_ALIAS,
+                )
+            elif mv is not None and mv.run_id is not None:
+                # The alias is resolved once and the model loaded by that version, so
+                # the model and its metadata describe the same version even if the
+                # alias moves while the application starts.
+                model = mlflow.pyfunc.load_model(
+                    f"models:/{_TUNING_MODEL_REGISTRY_NAME}/{mv.version}"
+                )
                 run = client.get_run(mv.run_id)
                 dataset_dvc_hash = run.data.tags.get("dvc_dataset_hash", "unknown")
 
@@ -190,10 +207,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     )
 
                 logger.info(
-                    "V2.3 /tuning ready: %s v%s @ Production "
+                    "V2.3 /tuning ready: %s v%s under the alias %s "
                     "(run_id=%s..., dvc_hash=%s, n_targets=%d)",
                     _TUNING_MODEL_REGISTRY_NAME,
                     mv.version,
+                    _TUNING_MODEL_ALIAS,
                     mv.run_id[:12],
                     dataset_dvc_hash[:12] if dataset_dvc_hash != "unknown" else "unknown",
                     len(target_columns),

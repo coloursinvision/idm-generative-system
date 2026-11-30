@@ -514,32 +514,29 @@ def train(
         # for flat metrics view but useful for offline diagnosis).
         mlflow.log_dict(per_region_per_target_rmse, "per_region_rmse.json")
 
-        # --- Log artifact, register, transition to Staging ---
-        # Split log/register/transition for deterministic version handle. The
-        # combined log_model(..., registered_model_name=...) call leaves the
-        # new version at default stage "None"; the post-train state must be
-        # stage="Staging". Promotion to "Production"
-        # remains a manual gate (human review of Staging metrics).
-        mlflow.sklearn.log_model(
+        # --- Log artifact, register, name the version challenger ---
+        # Registering apart from log_model returns the version the alias needs. MLflow
+        # deprecates registry stages in favour of aliases: challenger names the newest
+        # version, and serving reads champion, which moves only by hand after review of
+        # the challenger's metrics.
+        model_info = mlflow.sklearn.log_model(
             pipeline,
-            artifact_path="model",
+            name="model",
             serialization_format=mlflow.sklearn.SERIALIZATION_FORMAT_SKOPS,
             skops_trusted_types=SKOPS_TRUSTED_TYPES,
         )
-        model_uri = f"runs:/{run.info.run_id}/model"
         model_version = mlflow.register_model(
-            model_uri=model_uri,
+            model_uri=model_info.model_uri,
             name=config.registry_name,
         )
         client = MlflowClient()
-        client.transition_model_version_stage(
+        client.set_registered_model_alias(
             name=config.registry_name,
+            alias="challenger",
             version=model_version.version,
-            stage="Staging",
-            archive_existing_versions=False,
         )
         logger.info(
-            "Registered %s v%s @ Staging (run_id=%s)",
+            "Registered %s v%s as challenger (run_id=%s)",
             config.registry_name,
             model_version.version,
             run.info.run_id,
